@@ -2,10 +2,14 @@
 
 规则实现：
 - 一轮一跑，最多并行两条命令，命令（含超时后的整个进程组）全部退出才释放名额；
+- **命令实际启动成功才计入启动次数**；启动失败（程序不存在/无权限等）不扣额度、
+  不算断言失败，列出用例与原因，本轮跳过该用例，并按剩余额度另选可补齐缺测的用例；
+- 快速退出的用例按真实退出码与时限判定（退出太快导致 pgid 已回收也不报执行异常）；
 - 每次派发后，缺测模块必须仍能由在途用例 + 剩余额度内的用例补齐（集合覆盖可行性）；
 - 超时不计覆盖，自动另选用例补测；
-- 出现断言失败（退出码非 0 且非超时）后不再派发新用例，等在途用例收尾，本轮不放行；
-- 收尾后各选中模块都有用例通过且无断言失败才放行，否则列出失败用例或缺测模块。
+- 只有“进程已启动但退出码非 0（非超时）”才是断言失败，出现后停止派发新用例，
+  等在途用例收尾，本轮不放行；启动失败不触发熔断；
+- 收尾后各选中模块都有用例通过且无断言失败才放行，否则列出失败用例和/或缺测模块。
 """
 from __future__ import annotations
 
@@ -14,7 +18,7 @@ import time
 import uuid
 from itertools import combinations
 
-from .runner import run_command
+from .runner import LaunchError, launch_command, monitor_command
 from .tests.registry import MODULES, TestCase, all_cases
 
 MAX_PARALLEL = 2
@@ -36,17 +40,29 @@ def _min_cover_len(missing: frozenset[str], cases: list[TestCase]) -> int | None
 
 
 class Round:
-    def __init__(self, selected_modules: list[str], max_launches: int):
+    def __init__(
+        self,
+        selected_modules: list[str],
+        max_launches: int,
+        case_ids: list[str] | None = None,
+    ):
         self.id = uuid.uuid4().hex[:12]
         self.selected_modules = list(selected_modules)
         self.max_launches = max_launches
+        # 可选：把本轮候选限定为指定用例（页面“一键试跑样例”使用）；None 表示全量注册表
+        self.case_filter: frozenset[str] | None = (
+            frozenset(case_ids) if case_ids else None
+        )
         self.status = "running"  # running / passed / failed
-        self.started_count = 0
+        self.started_count = 0  # 仅统计“实际启动成功”的命令
         self.results: list[dict] = []
         self.events: list[dict] = []
         self.covered_modules: set[str] = set()
         self.failed_case_ids: list[str] = []
         self.timeout_case_ids: list[str] = []
+        # 启动失败（命令未能拉起）的用例：单独列出，不进 results、不计断言失败
+        self.launch_failed_case_ids: list[str] = []
+        self.launch_failures: list[dict] = []
         self.missing_at_finish: list[str] = []
         self.reason = ""
         self.started_at = time.monotonic()
@@ -74,11 +90,14 @@ class Round:
             "selected_modules": self.selected_modules,
             "max_launches": self.max_launches,
             "max_parallel": MAX_PARALLEL,
+            "case_ids": sorted(self.case_filter) if self.case_filter is not None else None,
             "started_count": self.started_count,
             "covered_modules": sorted(self.covered_modules),
             "missing_modules": sorted(set(self.selected_modules) - self.covered_modules),
             "failed_case_ids": list(self.failed_case_ids),
             "timeout_case_ids": list(self.timeout_case_ids),
+            "launch_failed_case_ids": list(self.launch_failed_case_ids),
+            "launch_failures": list(self.launch_failures),
             "missing_at_finish": list(self.missing_at_finish),
             "reason": self.reason,
             "elapsed_seconds": self.elapsed(),
@@ -94,10 +113,15 @@ class RoundManager:
         self.current: Round | None = None
         self.history: list[dict] = []
 
-    def start_round(self, selected_modules: list[str], max_launches: int) -> Round:
+    def start_round(
+        self,
+        selected_modules: list[str],
+        max_launches: int,
+        case_ids: list[str] | None = None,
+    ) -> Round:
         if self.current is not None and not self.current.settled:
             raise RuntimeError("上一轮测试尚未收尾，请等待结束后再发起新一轮")
-        round_obj = Round(selected_modules, max_launches)
+        round_obj = Round(selected_modules, max_launches, case_ids=case_ids)
         self.current = round_obj
         round_obj._task = asyncio.create_task(self._run(round_obj))
         return round_obj
@@ -128,7 +152,9 @@ class RoundManager:
     async def _schedule(self, rd: Round) -> None:
         selected = frozenset(rd.selected_modules)
         ordered = all_cases()
-        used: set[str] = set()
+        if rd.case_filter is not None:
+            ordered = [c for c in ordered if c.id in rd.case_filter]
+        used: set[str] = set()  # 已派发或已确认启动失败而跳过的用例 id
 
         rd.log("start", f"本轮选中模块 {sorted(selected)}，启动次数上限 {rd.max_launches}，并行上限 {MAX_PARALLEL}")
 
@@ -169,9 +195,13 @@ class RoundManager:
                 if rd._in_flight:
                     await self._wait_one_slot(rd)
                     continue
+                if need is None:
+                    detail = "剩余候选中没有能覆盖全部缺测模块的用例"
+                else:
+                    detail = f"至少还需 {need} 条用例"
                 rd.log(
                     "infeasible",
-                    f"剩余额度 {budget} 内无法补齐缺测模块 {sorted(unaddressed)}（至少还需 {need} 条）",
+                    f"剩余额度 {budget} 内无法补齐缺测模块 {sorted(unaddressed)}（{detail}）",
                 )
                 break
 
@@ -183,22 +213,45 @@ class RoundManager:
                 rd.log("infeasible", f"不存在保持可行性的派发选择，缺测 {sorted(unaddressed)}")
                 break
 
-            # 名额控制：在途达到 2 条时等待，全部退出才腾出名额
+            # 名额控制必须在“等待启动结果”之前守住：在途达到 2 条时等待，
+            # 命令及其整个进程组全部退出才腾出名额。
             if len(rd._in_flight) >= MAX_PARALLEL:
                 await self._wait_one_slot(rd)
                 continue
 
+            # 先占位标记，保证启动失败的用例本轮不会被再次选中（本轮跳过该用例）
             used.add(choice.id)
-            rd.started_count += 1
             rd.log(
                 "plan",
-                f"派发 {choice.id}（覆盖 {list(choice.modules)}，时限 {choice.timeout}s，"
-                f"已启动 {rd.started_count}/{rd.max_launches}）",
+                f"计划派发 {choice.id}（覆盖 {list(choice.modules)}，时限 {choice.timeout}s，"
+                f"当前实际启动 {rd.started_count}/{rd.max_launches}），等待命令实际启动",
             )
-            task = asyncio.create_task(
-                run_command(
+
+            # 启动握手：launch_command 成功返回才说明命令真正拉起；
+            # 这里 await 期间调度循环不并发派发，并行/额度上限不会被突破。
+            try:
+                handle = await launch_command(
                     choice.id,
                     choice.command,
+                    on_event=lambda kind, msg, r=rd: r.log(kind, msg),
+                )
+            except LaunchError as exc:
+                self._record_launch_failure(rd, choice, exc)
+                # 不增加 started_count（命令未启动）、不设置断言熔断；
+                # choice.id 已在 used 中 -> 下一轮按剩余额度另选补测用例。
+                await asyncio.sleep(0)
+                continue
+
+            # 命令实际启动成功，此刻才扣减一次启动额度
+            rd.started_count += 1
+            rd.log(
+                "launch_count",
+                f"{choice.id} 已实际启动，启动计数 {rd.started_count}/{rd.max_launches}",
+            )
+
+            task = asyncio.create_task(
+                monitor_command(
+                    handle,
                     choice.timeout,
                     on_event=lambda kind, msg, r=rd: r.log(kind, msg),
                 )
@@ -216,6 +269,25 @@ class RoundManager:
             await asyncio.gather(*list(rd._in_flight), return_exceptions=True)
 
         self._finalize(rd)
+
+    @staticmethod
+    def _record_launch_failure(rd: Round, case: TestCase, exc: LaunchError) -> None:
+        """登记一次“命令未能启动”：列出用例与原因，但不视为断言失败。"""
+        entry = {
+            "case_id": case.id,
+            "title": case.title,
+            "modules": list(case.modules),
+            "command": list(case.command),
+            "reason": exc.reason,
+            "at": round(time.monotonic() - rd.started_at, 3),
+        }
+        rd.launch_failures.append(entry)
+        rd.launch_failed_case_ids.append(case.id)
+        rd.log(
+            "launch_failed",
+            f"{case.id} 未能启动，本轮跳过该用例且不扣启动额度（原因：{exc.reason}）；"
+            f"将按剩余额度另选可补齐 {list(case.modules)} 的用例",
+        )
 
     @staticmethod
     def _inflight_modules(rd: Round) -> frozenset[str]:
@@ -279,6 +351,23 @@ class RoundManager:
         elif result.status == "timeout":
             rd.timeout_case_ids.append(case.id)
             rd.log("retest", f"{case.id} 超时不计覆盖，将另选用例补测相关模块 {list(case.modules)}")
+        elif result.status == "launch_failed":
+            # 防御分支：正常路径下启动握手在调度循环内完成，不会走到这里。
+            rd.launch_failed_case_ids.append(case.id)
+            rd.launch_failures.append(
+                {
+                    "case_id": case.id,
+                    "title": case.title,
+                    "modules": list(case.modules),
+                    "command": list(case.command),
+                    "reason": result.launch_error or "启动失败",
+                    "at": round(time.monotonic() - rd.started_at, 3),
+                }
+            )
+            rd.log(
+                "launch_failed",
+                f"{case.id} 未能启动，跳过且不计断言失败（原因：{result.launch_error}）",
+            )
         else:
             rd.failed_case_ids.append(case.id)
             rd._assertion_abort = True

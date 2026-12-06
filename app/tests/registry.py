@@ -47,6 +47,25 @@ REGISTRY: dict[str, TestCase] = {
     tc.id: tc
     for tc in (
         TestCase(
+            id="cache-quick-001",
+            title="缓存快速退出自检（秒退样例）",
+            command=[_py(), _script("quick_exit_pass.py")],
+            modules=("cache",),
+            timeout=5.0,
+            priority=5,
+            demo_note="脚本启动后立即以退出码 0 结束（不 sleep），验证快速退出按退出码正常判定，不误报执行异常",
+        ),
+        TestCase(
+            id="collect-launch-fail-001",
+            title="采集检查程序启动失败（启动失败演示用例）",
+            command=["/opt/gateway-ci/bin/collect-check"],
+            modules=("collect",),
+            timeout=5.0,
+            priority=5,
+            demo_note="命令指向镜像/本机中不存在的采集检查程序，exec 阶段即失败；"
+            "调度器应列出用例与原因、跳过且不扣启动额度，再另选补测用例",
+        ),
+        TestCase(
             id="collect-timeout-001",
             title="采集链路心跳（超时演示用例）",
             command=[_py(), _script("collect_timeout.py")],

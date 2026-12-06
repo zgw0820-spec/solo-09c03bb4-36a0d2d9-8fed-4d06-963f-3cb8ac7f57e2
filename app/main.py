@@ -6,15 +6,19 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from .scheduler import RoundManager
-from .tests.registry import MODULES, MODULE_LABELS, all_cases, case_payload
+from .tests.registry import MODULES, MODULE_LABELS, REGISTRY, all_cases, case_payload
 
-app = FastAPI(title="网关发布前模块测试台", version="1.0.0")
+app = FastAPI(title="网关发布前模块测试台", version="1.1.0")
 manager = RoundManager()
 
 
 class RoundRequest(BaseModel):
     modules: list[str] = Field(..., min_length=1, description="本轮勾选的模块")
     max_launches: int = Field(..., ge=1, le=20, description="本轮命令启动次数上限")
+    case_ids: list[str] | None = Field(
+        default=None,
+        description="可选：把候选用例限定为指定 id（页面一键样例使用）；缺省为全量注册表",
+    )
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -38,8 +42,14 @@ async def create_round(req: RoundRequest) -> dict:
     invalid = [m for m in req.modules if m not in MODULES]
     if invalid:
         raise HTTPException(status_code=400, detail=f"未知模块: {invalid}")
+    if req.case_ids is not None:
+        if not req.case_ids:
+            raise HTTPException(status_code=400, detail="case_ids 不能为空；不传则使用全部内置用例")
+        unknown = [cid for cid in req.case_ids if cid not in REGISTRY]
+        if unknown:
+            raise HTTPException(status_code=400, detail=f"未知用例 id: {unknown}")
     try:
-        rd = manager.start_round(req.modules, req.max_launches)
+        rd = manager.start_round(req.modules, req.max_launches, case_ids=req.case_ids)
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return rd.to_dict()
@@ -77,6 +87,9 @@ PAGE_HTML = """<!DOCTYPE html>
   input[type=number] { width:90px; padding:6px; border:1px solid var(--bd); border-radius:6px; }
   button { padding:8px 20px; border:0; border-radius:6px; background:#0969da; color:#fff; font-size:14px; cursor:pointer; }
   button:disabled { background:#8c959f; cursor:not-allowed; }
+  button.demo-btn { padding:6px 12px; font-size:13px; background:#fff; color:#0969da; border:1px solid #0969da; margin:4px 6px 0 0; }
+  button.demo-btn:hover:not(:disabled) { background:#ddf4ff; }
+  button.demo-btn:disabled { color:#8c959f; border-color:var(--bd); background:var(--bg); }
   .stat { display:flex; gap:24px; flex-wrap:wrap; font-size:14px; }
   .stat b { font-size:18px; }
   .badge { display:inline-block; padding:2px 10px; border-radius:12px; font-size:13px; font-weight:600; }
@@ -91,8 +104,8 @@ PAGE_HTML = """<!DOCTYPE html>
   .st-failed { color:var(--bad); font-weight:600; }
   .st-timeout { color:var(--warn); font-weight:600; }
   #events { max-height:260px; overflow:auto; background:#0d1117; color:#c9d1d9; padding:10px; border-radius:6px; font-family:ui-monospace, Menlo, Consolas, monospace; font-size:12px; }
-  .ev-timeout { color:#ffa657; } .ev-assertion, .ev-error, .ev-infeasible, .ev-budget { color:#ff7b72; }
-  .ev-gate, .ev-covered { color:#7ee787; } .ev-dispatch, .ev-plan { color:#79c0ff; }
+  .ev-timeout { color:#ffa657; } .ev-assertion, .ev-error, .ev-infeasible, .ev-budget, .ev-launch_failed { color:#ff7b72; }
+  .ev-gate, .ev-covered { color:#7ee787; } .ev-dispatch, .ev-plan, .ev-launch_count { color:#79c0ff; }
   .reason { padding:10px 12px; border-radius:6px; font-size:14px; }
   .reason.passed { background:#dafbe1; } .reason.failed { background:#ffebe9; }
   .chip { display:inline-block; padding:1px 8px; border-radius:10px; background:var(--bg); border:1px solid var(--bd); margin:2px; font-size:12px; }
@@ -100,20 +113,27 @@ PAGE_HTML = """<!DOCTYPE html>
 </head>
 <body>
 <h1>网关发布前模块测试台</h1>
-<div class="sub">勾选受影响模块 → 设定本轮命令启动次数上限 → 实跑内置用例（并行上限 2，超时终止整组进程，超时不计覆盖并自动补测）</div>
+<div class="sub">勾选受影响模块 → 设定本轮命令启动次数上限 → 实跑内置用例（并行上限 2，超时终止整组进程；命令实际启动才计数，启动失败跳过不扣额度并自动补测，快速退出按退出码判定）</div>
 
-<div class="card">
+<div class="card" id="controlCard">
   <div style="margin-bottom:12px"><b>1. 选择本轮受影响模块</b></div>
   <div class="mods" id="mods"></div>
   <div style="margin:14px 0 6px"><b>2. 本轮命令启动次数上限</b></div>
   <input type="number" id="maxLaunches" value="6" min="1" max="20">
   <div style="margin-top:14px"><button id="runBtn" onclick="startRound()">实跑一轮</button></div>
+  <div style="margin-top:14px;padding-top:12px;border-top:1px dashed var(--bd)">
+    <b>内置样例一键试跑：</b><br>
+    <button type="button" class="demo-btn" onclick="startDemo('launch')">① 启动失败后补测（采集，约 1 秒）</button>
+    <button type="button" class="demo-btn" onclick="startDemo('quick')">② 快速退出（缓存秒退）</button>
+    <button type="button" class="demo-btn" onclick="startDemo('timeout')">③ 超时补测（采集，约 6 秒）</button>
+  </div>
 </div>
 
 <div class="card" id="resultCard" style="display:none">
   <div class="stat">
     <div>轮次状态：<span id="rStatus"></span></div>
     <div>实际启动次数：<b id="rStarted"></b> / <span id="rMax"></span></div>
+    <div>启动失败跳过：<b id="rLaunchFail">0</b></div>
     <div>总用时：<b id="rElapsed"></b> s</div>
     <div>在途命令：<b id="rInFlight"></b></div>
   </div>
@@ -124,8 +144,16 @@ PAGE_HTML = """<!DOCTYPE html>
   <div id="rReason" style="margin-top:10px"></div>
 </div>
 
+<div class="card" id="launchCard" style="display:none">
+  <b>未能启动的用例（本轮已跳过，不占用启动额度，也不计断言失败）</b>
+  <table style="margin-top:8px">
+    <thead><tr><th>用例</th><th>标题</th><th>命令</th><th>失败原因</th><th>发生时刻</th></tr></thead>
+    <tbody id="launchRows"></tbody>
+  </table>
+</div>
+
 <div class="card" id="tableCard" style="display:none">
-  <b>用例执行结果</b>
+  <b>用例执行结果（均为实际启动的命令）</b>
   <table style="margin-top:8px">
     <thead><tr><th>用例</th><th>覆盖模块</th><th>时限</th><th>耗时</th><th>退出码</th><th>状态</th><th>输出 / 错误</th></tr></thead>
     <tbody id="rows"></tbody>
@@ -147,25 +175,53 @@ async function loadMeta() {
     `<label><input type="checkbox" value="${m.id}"> ${m.label}（${m.id}）</label>`).join('');
 }
 
+const DEMOS = {
+  // 启动失败用例（不存在的采集检查程序）+ 可补齐采集的基础自检，限定候选保证样例短而确定
+  launch: {modules: ["collect"], max_launches: 2, case_ids: ["collect-launch-fail-001", "collect-basic-002"]},
+  // 启动后立即退出码 0 的快速退出样例
+  quick: {modules: ["cache"], max_launches: 1, case_ids: ["cache-quick-001"]},
+  // 经典超时补测（走全量调度顺序，约 6 秒）
+  timeout: {modules: ["collect"], max_launches: 3},
+};
+
+function setControlsDisabled(disabled) {
+  document.getElementById('runBtn').disabled = disabled;
+  document.querySelectorAll('button.demo-btn').forEach(b => { b.disabled = disabled; });
+}
+
 async function startRound() {
   const modules = [...document.querySelectorAll('#mods input:checked')].map(e => e.value);
   const max_launches = parseInt(document.getElementById('maxLaunches').value, 10);
   if (!modules.length) { alert('请至少勾选一个模块'); return; }
   if (!Number.isInteger(max_launches) || max_launches < 1) { alert('启动次数上限须为正整数'); return; }
-  document.getElementById('runBtn').disabled = true;
+  await runPayload({modules, max_launches});
+}
+
+async function startDemo(kind) {
+  const payload = DEMOS[kind];
+  if (!payload) return;
+  // 同步勾选状态，让页面与样例载荷一致
+  document.querySelectorAll('#mods input').forEach(e => { e.checked = payload.modules.includes(e.value); });
+  document.getElementById('maxLaunches').value = payload.max_launches;
+  await runPayload(payload);
+}
+
+async function runPayload(payload) {
+  setControlsDisabled(true);
   try {
     const resp = await fetch('/api/rounds', {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({modules, max_launches})
+      body: JSON.stringify(payload)
     });
     const data = await resp.json();
-    if (!resp.ok) { alert(data.detail || '启动失败'); document.getElementById('runBtn').disabled = false; return; }
+    if (!resp.ok) { alert(data.detail || '启动失败'); setControlsDisabled(false); return; }
     currentId = data.id;
     ['resultCard','tableCard','eventCard'].forEach(id => document.getElementById(id).style.display='block');
+    document.getElementById('launchCard').style.display = 'none';
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = setInterval(poll, 500);
     poll();
-  } catch (e) { alert('请求失败: ' + e); document.getElementById('runBtn').disabled = false; }
+  } catch (e) { alert('请求失败: ' + e); setControlsDisabled(false); }
 }
 
 async function poll() {
@@ -175,7 +231,7 @@ async function poll() {
   render(d);
   if (d.settled) {
     clearInterval(pollTimer); pollTimer = null;
-    document.getElementById('runBtn').disabled = false;
+    setControlsDisabled(false);
   }
 }
 
@@ -185,6 +241,7 @@ function render(d) {
   document.getElementById('rStatus').innerHTML = `<span class="badge ${d.status}">${ {running:'进行中',passed:'放行',failed:'不予放行'}[d.status] }</span>`;
   document.getElementById('rStarted').textContent = d.started_count;
   document.getElementById('rMax').textContent = d.max_launches;
+  document.getElementById('rLaunchFail').textContent = (d.launch_failures || []).length;
   document.getElementById('rElapsed').textContent = d.elapsed_seconds;
   document.getElementById('rInFlight').textContent = d.in_flight;
   document.getElementById('rCovered').innerHTML = d.covered_modules.map(m=>`<span class="chip">${esc(m)}</span>`).join('') || '—';
@@ -193,6 +250,18 @@ function render(d) {
   reasonEl.className = 'reason ' + d.status;
   reasonEl.textContent = d.reason || '';
 
+  const launchFailures = d.launch_failures || [];
+  document.getElementById('launchCard').style.display = launchFailures.length ? 'block' : 'none';
+  document.getElementById('launchRows').innerHTML = launchFailures.map(f => `
+    <tr>
+      <td>${esc(f.case_id)}</td>
+      <td>${esc(f.title || '')}</td>
+      <td class="mono">${esc((f.command || []).join(' '))}</td>
+      <td class="mono" style="color:#cf222e">${esc(f.reason)}</td>
+      <td>${f.at}s</td>
+    </tr>`).join('');
+
+  const STATUS_LABEL = {passed:'通过',failed:'断言失败',timeout:'超时被杀',launch_failed:'启动失败'};
   document.getElementById('rows').innerHTML = d.results.map(r => {
     const c = caseMap[r.case_id] || {modules: [], timeout: '—'};
     return `
@@ -202,7 +271,7 @@ function render(d) {
       <td>${c.timeout}s</td>
       <td>${r.duration}s</td>
       <td>${r.exit_code ?? '—'}</td>
-      <td class="st-${r.status}">${ {passed:'通过',failed:'断言失败',timeout:'超时被杀'}[r.status] }${r.timed_out && r.killed_pids.length ? '<br>回收进程: ' + esc(r.killed_pids.join(',')) : ''}</td>
+      <td class="st-${r.status}">${STATUS_LABEL[r.status] || r.status}${r.timed_out && r.killed_pids.length ? '<br>回收进程: ' + esc(r.killed_pids.join(',')) : ''}</td>
       <td class="mono">${esc(r.stdout)}${r.stderr ? '\\n[stderr]\\n' + esc(r.stderr) : ''}</td>
     </tr>`;}).join('');
 
